@@ -1,0 +1,110 @@
+# Cohort and feature configuration
+# All design decisions made in Phase 0 are captured here for reproducibility.
+
+cohort:
+  name: "cohort_a"
+  description: "Visits with all 6 modalities available simultaneously and a non-null DX label."
+
+  # Filter rules applied in this order
+  require_label: true                # DX (per-visit diagnosis) must be non-empty
+  require_all_modalities: true       # All modalities listed in `modalities` below must have numeric values
+  drop_modalities_below_coverage: 0.10   # Hard exclusion threshold (e.g. Tau-PET, DTI)
+
+# DX → 3 classes mapping (also handles transition labels)
+label_mapping:
+  NC:  ["NL", "MCI to NL"]
+  MCI: ["MCI", "NL to MCI", "Dementia to MCI"]
+  AD:  ["Dementia", "MCI to Dementia", "NL to Dementia"]
+
+# Demographic features always available at episode start (free, no acquisition action)
+demographics:
+  - AGE
+  - PTGENDER
+  - PTEDUCAT
+
+# Modality groups ; each group is one test-acquisition action in the MDP
+# Costs are PROVISIONAL relative units, normalised so that "cognitive battery" = 1.
+# To be refined in Phase 4 (reward design) with real Medicare/SNS pricing references.
+modalities:
+
+  cognitive:
+    cost: 1.0
+    description: "Cognitive battery (paper-and-pencil tests, 30-60 min)."
+    features:
+      - MMSE
+      - CDRSB
+      - ADAS11
+      - ADAS13
+      - RAVLT_immediate
+      - RAVLT_learning
+      - RAVLT_forgetting
+      - RAVLT_perc_forgetting
+      - FAQ
+      - MOCA
+    # Features partially used as criteria in the clinical DX assignment.
+    # CDRSB (Clinical Dementia Rating - Sum of Boxes) is the canonical dementia-
+    # staging instrument: CDR 0 = normal, CDR 0.5 = MCI, CDR ≥ 1 = dementia.
+    # Predicting DX from CDRSB therefore involves label circularity.
+    # FAQ (Functional Activities Questionnaire) is informant-rated functional
+    # impairment, also used as a diagnostic criterion in NIA-AA guidelines.
+    # The "clean" supervised baselines and the main RL setup EXCLUDE these from
+    # the predictor set to avoid trivial label leakage. They are kept in the
+    # cohort filter (must be non-NaN) so the cohort size matches across analyses.
+    leaky_features:
+      - CDRSB
+      - FAQ
+
+  apoe:
+    cost: 5.0
+    description: "APOE4 genotyping (one-time blood test)."
+    features:
+      - APOE4
+
+  mri:
+    cost: 15.0
+    description: "Structural MRI — non-contrast, FreeSurfer summary volumes."
+    features:
+      - Ventricles
+      - Hippocampus
+      - WholeBrain
+      - Entorhinal
+      - Fusiform
+      - MidTemp
+      - ICV
+
+  fdg_pet:
+    cost: 30.0
+    description: "FDG-PET (metabolic activity)."
+    features:
+      - FDG
+
+  amyloid_pet:
+    cost: 50.0
+    description: "Amyloid-PET (AV45 tracer)."
+    features:
+      - AV45
+
+  csf:
+    cost: 25.0
+    description: "CSF biomarkers via lumbar puncture (invasive — extra penalty)."
+    features:
+      - ABETA_UPENNBIOMK9_04_19_17
+      - TAU_UPENNBIOMK9_04_19_17
+      - PTAU_UPENNBIOMK9_04_19_17
+
+# Modalities EXCLUDED from this study and the reason
+excluded_modalities:
+  tau_pet:
+    reason: "Only 89/12741 visits (0.7%) and 85/1737 subjects have numeric AV1451 — insufficient."
+  dti:
+    reason: "Only 788/12741 visits (6.2%) and 249/1737 subjects have numeric DTI features."
+
+# Path to the raw CSVs (relative to project root)
+paths:
+  raw_csv:        "data/raw/TADPOLE_D1_D2.csv"
+  raw_dict:       "data/raw/TADPOLE_D1_D2_Dict.csv"
+  processed_dir:  "data/processed"
+  splits_dir:     "data/splits"
+
+# Reproducibility
+seed: 42

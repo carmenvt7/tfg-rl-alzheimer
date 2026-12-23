@@ -1,0 +1,25 @@
+# Dependencias directas del proyecto.
+# Las versiones son las que se usaron durante el desarrollo (Windows + Python 3.11).
+# Las versiones >= indicadas son las mínimas razonables; en la práctica
+# cualquier minor reciente debería funcionar.
+
+# Datos y cálculo numérico
+numpy>=1.26
+pandas>=2.0
+scikit-learn>=1.4
+pyyaml>=6.0
+
+# Clasificadores supervisados
+xgboost>=2.0
+
+# Aprendizaje por refuerzo
+torch>=2.0
+gymnasium>=0.29
+stable-baselines3>=2.0
+sb3-contrib>=2.0
+
+# Visualización
+matplotlib>=3.7
+
+# Tests
+pytest>=8.0

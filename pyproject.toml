@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tfg-alz"
+version = "0.1.0"
+description = "Early Alzheimer diagnosis as a sequential decision: RL for adaptive test acquisition"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Carmen Vázquez Triñanes" }]
+license = { text = "MIT" }
+keywords = ["alzheimer", "reinforcement-learning", "active-feature-acquisition", "tadpole", "adni"]
+
+dependencies = [
+    # Core scientific stack
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+    # Configuration
+    "pyyaml>=6.0",
+    # Plotting (used in notebooks and scripts)
+    "matplotlib>=3.8",
+    "seaborn>=0.13",
+    # ML / RL (added progressively as phases advance)
+    "torch>=2.2",
+    "gymnasium>=0.29",
+    "stable-baselines3>=2.0",
+    "sb3-contrib>=2.0",
+    # XGBoost for the strong supervised baseline (Phase 2)
+    "xgboost>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=4.1",
+    "ruff>=0.4",
+    "ipykernel>=6.29",
+    "jupyter>=1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "SIM"]
+ignore = ["E501"]  # handled by formatter
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"

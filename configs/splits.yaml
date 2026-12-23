@@ -1,0 +1,23 @@
+# Subject-level train/val/test splits
+# CRITICAL: splits must be at SUBJECT level (RID), never at visit level.
+# Visits from the same subject in train and test would leak information.
+
+splits:
+  train_frac: 0.70
+  val_frac:   0.15
+  test_frac:  0.15
+
+  # Stratification target: baseline diagnosis (DX_bl simplified to 3 classes)
+  # Ensures all three classes are represented in each split with similar proportions.
+  stratify_by: "DX_bl3"
+
+  # Unit of split. We split by RID (subject), then assign all visits of a subject
+  # to whichever split the subject was assigned to.
+  group_column: "RID"
+
+  seed: 42
+
+  # K-fold cross-validation parameters (used in Phase 2 for baseline evaluation)
+  kfold:
+    n_splits: 5
+    shuffle: true

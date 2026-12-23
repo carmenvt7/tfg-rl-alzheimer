@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    balanced_accuracy_score,
+    f1_score,
+    roc_auc_score,
+)
+from stable_baselines3 import DQN
+
+from tfg_alz.data import load_feature_config
+from tfg_alz.env import DiagnosticEnv, EnvConfig, Standardizer
+from tfg_alz.utils import setup_logging
+
+logger = logging.getLogger("scripts.evaluate_dqn")
+
+
+def softmax(x: np.ndarray) -> np.ndarray:
+    z = x - x.max()
+    e = np.exp(z)
+    return e / e.sum()
+
+
+def q_values(model: DQN, obs: np.ndarray) -> np.ndarray:
+    """Run the DQN's Q-network on a single observation, return Q(s, a) for
+    all actions as a 1-D numpy array.
+    """
+    obs_t = torch.from_numpy(obs).float().unsqueeze(0)
+    with torch.no_grad():
+        q = model.q_net(obs_t).squeeze(0).cpu().numpy()
+    return q
+
+
+def rollout_on_test(
+    model: DQN,
+    env: DiagnosticEnv,
+    test_df: pd.DataFrame,
+    modality_costs: np.ndarray,
+) -> dict:
+    """Run DQN on every visit of `test_df` with action masking. Returns
+    predictions, probabilities, true labels, RIDs, and per-episode stats.
+    """
+    n = len(test_df)
+
+    y_true   = np.zeros(n, dtype=np.int64)
+    y_pred   = np.zeros(n, dtype=np.int64)
+    y_proba  = np.zeros((n, 3), dtype=np.float64)
+    rid_arr  = np.zeros(n, dtype=np.int64)
+    cost_arr = np.zeros(n, dtype=np.float64)
+    len_arr  = np.zeros(n, dtype=np.int64)
+    modalities_used = np.zeros((n, 6), dtype=np.int64)
+
+    for patient_idx in range(n):
+        obs, info = env.reset(options={"patient_idx": patient_idx})
+        episode_cost = 0.0
+        episode_length = 0
+        last_q = None
+        last_action = None
+        done = False
+        while not done:
+            q = q_values(model, obs)
+            mask = np.asarray(info["action_mask"], dtype=bool)
+            q_masked = q.copy()
+            q_masked[~mask] = -np.inf
+            action = int(np.argmax(q_masked))
+
+            if action < 6:
+                episode_cost += float(modality_costs[action])
+                modalities_used[patient_idx, action] += 1
+
+            last_q = q
+            last_action = action
+            obs, _reward, terminated, truncated, info = env.step(action)
+            episode_length += 1
+            done = terminated or truncated
+
+        # Diagnose-class probabilities: softmax over the three diagnose
+        # Q-values. Not calibrated, but gives a usable probability ranking
+        # for AUC and AUPRC.
+        class_q = last_q[6:9]
+        probs = softmax(class_q)
+
+        y_true[patient_idx]  = int(env._true_label)
+        y_pred[patient_idx]  = int(last_action) - 6
+        y_proba[patient_idx] = probs
+        rid_arr[patient_idx] = int(test_df.iloc[patient_idx]["RID"])
+        cost_arr[patient_idx]   = episode_cost
+        len_arr[patient_idx]    = episode_length
+
+    return {
+        "y_true":           y_true,
+        "y_pred":           y_pred,
+        "y_proba":          y_proba,
+        "rid":              rid_arr,
+        "cost":             cost_arr,
+        "length":           len_arr,
+        "modalities_used":  modalities_used,
+    }
+
+
+def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray, y_proba: np.ndarray) -> dict:
+    """Compute the metric suite (mirrors 09_evaluate_bc.py)."""
+    metrics = {}
+    metrics["accuracy"]          = accuracy_score(y_true, y_pred)
+    metrics["balanced_accuracy"] = balanced_accuracy_score(y_true, y_pred)
+    metrics["f1_macro"]          = f1_score(y_true, y_pred, average="macro")
+
+    try:
+        metrics["auc_macro_ovr"] = roc_auc_score(
+            y_true, y_proba, multi_class="ovr", average="macro",
+        )
+    except ValueError:
+        metrics["auc_macro_ovr"] = float("nan")
+
+    auprc_per_class = []
+    for k in range(3):
+        y_true_bin = (y_true == k).astype(int)
+        if y_true_bin.sum() == 0:
+            continue
+        auprc_per_class.append(average_precision_score(y_true_bin, y_proba[:, k]))
+    metrics["auprc_macro"] = float(np.mean(auprc_per_class)) if auprc_per_class else float("nan")
+
+    return metrics
+
+
+def bootstrap_metrics(rollout: dict, n_bootstrap: int = 1000, seed: int = 42) -> dict:
+    """Subject-level bootstrap."""
+    rng = np.random.default_rng(seed)
+    unique_rids = np.unique(rollout["rid"])
+
+    point_estimates = compute_metrics(
+        rollout["y_true"], rollout["y_pred"], rollout["y_proba"]
+    )
+
+    boot_metric_lists: dict[str, list] = {k: [] for k in point_estimates}
+    boot_metric_lists["mean_cost"]   = []
+    boot_metric_lists["mean_length"] = []
+
+    for _ in range(n_bootstrap):
+        sampled_rids = rng.choice(unique_rids, size=len(unique_rids), replace=True)
+        idx_list = []
+        for rid in sampled_rids:
+            idx_list.extend(np.where(rollout["rid"] == rid)[0])
+        idx = np.array(idx_list, dtype=np.int64)
+        if len(idx) == 0:
+            continue
+
+        m = compute_metrics(
+            rollout["y_true"][idx],
+            rollout["y_pred"][idx],
+            rollout["y_proba"][idx],
+        )
+        for k, v in m.items():
+            if not np.isnan(v):
+                boot_metric_lists[k].append(v)
+        boot_metric_lists["mean_cost"].append(float(rollout["cost"][idx].mean()))
+        boot_metric_lists["mean_length"].append(float(rollout["length"][idx].mean()))
+
+    summary = {}
+    for k, vals in boot_metric_lists.items():
+        if k in point_estimates:
+            point = point_estimates[k]
+        elif k == "mean_cost":
+            point = float(rollout["cost"].mean())
+        elif k == "mean_length":
+            point = float(rollout["length"].mean())
+        else:
+            point = float("nan")
+
+        arr = np.array(vals, dtype=float)
+        if len(arr) == 0:
+            summary[k] = {"point": point, "ci_low": float("nan"), "ci_high": float("nan")}
+        else:
+            summary[k] = {
+                "point":   point,
+                "mean":    float(arr.mean()),
+                "ci_low":  float(np.percentile(arr, 2.5)),
+                "ci_high": float(np.percentile(arr, 97.5)),
+            }
+
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir",       type=Path, required=True,
+                        help="Directory containing dqn_model.zip and metadata.json.")
+    parser.add_argument("--cohort-config", type=Path, default=Path("configs/cohort.yaml"))
+    parser.add_argument("--env-config",    type=Path, default=Path("configs/env.yaml"))
+    parser.add_argument("--root",          type=Path, default=Path("."))
+    parser.add_argument("--n-bootstrap",   type=int, default=1000)
+    parser.add_argument("--seed",          type=int, default=42)
+    args = parser.parse_args()
+
+    setup_logging()
+
+    # ---- Load model + metadata ------------------------------------------
+    with (args.run_dir / "metadata.json").open(encoding="utf-8") as fh:
+        metadata = json.load(fh)
+    lambda_cost   = float(metadata["lambda_cost"])
+    exclude_leaky = bool(metadata["exclude_leaky"])
+
+    model = DQN.load(args.run_dir / "dqn_model.zip", device="cpu")
+    logger.info("Loaded DQN from %s (lambda_cost=%g)", args.run_dir, lambda_cost)
+
+    # ---- Build test env --------------------------------------------------
+    cohort_cfg   = load_feature_config(args.cohort_config)
+    base_env_cfg = EnvConfig.from_yaml(args.env_config)
+    env_cfg      = dataclasses.replace(base_env_cfg, lambda_cost=lambda_cost)
+
+    leaky = set(cohort_cfg.all_leaky_features()) if exclude_leaky else set()
+    feature_columns: list[str] = list(cohort_cfg.demographics)
+    for modality in cohort_cfg.modalities:
+        for feat in modality.features:
+            if feat not in leaky:
+                feature_columns.append(feat)
+
+    splits_dir = args.root / cohort_cfg.paths["splits_dir"]
+    train_df = pd.read_csv(splits_dir / f"{cohort_cfg.name}_train.csv")
+    test_df  = pd.read_csv(splits_dir / f"{cohort_cfg.name}_test.csv")
+    standardizer = Standardizer.fit(train_df, feature_columns)
+    test_env = DiagnosticEnv(
+        cohort_df=test_df,
+        cfg=cohort_cfg,
+        standardizer=standardizer,
+        env_cfg=env_cfg,
+    )
+    n_test_patients = len(test_df)
+    logger.info("Built test env with %d patients", n_test_patients)
+
+    modality_costs = np.array([m.cost for m in cohort_cfg.modalities], dtype=float)
+
+    # ---- Roll out + metrics ----------------------------------------------
+    logger.info("Rolling out DQN on test...")
+    rollout = rollout_on_test(model, test_env, test_df, modality_costs)
+
+    logger.info("Computing metrics + %d bootstrap iterations...", args.n_bootstrap)
+    summary = bootstrap_metrics(rollout, n_bootstrap=args.n_bootstrap, seed=args.seed)
+
+    modality_use = rollout["modalities_used"].sum(axis=0)
+    modality_names = [m.name for m in cohort_cfg.modalities]
+    modality_usage = {n: int(c) for n, c in zip(modality_names, modality_use)}
+
+    # ---- Persist ---------------------------------------------------------
+    output = {
+        "model":          "dqn",
+        "lambda_cost":    lambda_cost,
+        "n_patients":     n_test_patients,
+        "n_subjects":     int(np.unique(rollout["rid"]).size),
+        "exclude_leaky":  exclude_leaky,
+        "metrics":        summary,
+        "modality_usage": modality_usage,
+        "modality_costs": {n: float(c) for n, c in zip(modality_names, modality_costs)},
+    }
+    out_path = args.run_dir / "test_results.json"
+    with out_path.open("w", encoding="utf-8") as fh:
+        json.dump(output, fh, indent=2)
+    logger.info("Wrote %s", out_path)
+
+    # ---- Console table ---------------------------------------------------
+    print(f"\n=== DQN EVALUATION ON TEST (lambda={lambda_cost}) ===")
+    print(f"Patients: {n_test_patients} visits, {output['n_subjects']} unique subjects")
+    print(f"\n{'Metric':<22} {'Point':>8} {'95% CI':>22}")
+    print("-" * 56)
+    for k in ("accuracy", "balanced_accuracy", "f1_macro", "auc_macro_ovr",
+              "auprc_macro", "mean_cost", "mean_length"):
+        m = summary[k]
+        if np.isnan(m["point"]):
+            continue
+        print(f"{k:<22} {m['point']:>8.3f} [{m['ci_low']:>6.3f}, {m['ci_high']:>6.3f}]")
+
+    print("\nModality usage:")
+    for name, count in modality_usage.items():
+        pct = 100.0 * count / n_test_patients
+        print(f"  {name:<16} {count:>5}  ({pct:>5.1f}% of patients)")
+
+
+if __name__ == "__main__":
+    main()
